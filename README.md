@@ -78,6 +78,8 @@ The WebAssembly SDK is experimental. See the [WebAssembly SDK](sdk/README.md) an
 
 Add reusable instructions with [skills](https://fx.sh/docs/capabilities/skills), connect external tools through [MCP](https://fx.sh/docs/capabilities/mcp), or delegate independent work to [subagents](https://fx.sh/docs/capabilities/subagents). Project instruction files may link within their scope, and read-only workspace or compatibility skill directories may link within their owning workspace or home; managed skills, `SKILL.md` files, resources, and escaping links remain no-follow. `fx status` and `fx doctor` report an invalid trusted MCP profile without starting its servers.
 
+`web_fetch` retrieves pages directly and converts HTML to Markdown in process. Set `FX_WEB_FETCH_BACKEND=firecrawl` together with `FIRECRAWL_API_KEY` to retrieve them through [Firecrawl](https://docs.firecrawl.dev) instead, which returns Markdown for pages that need browser rendering. Both are required, so a `FIRECRAWL_API_KEY` alone keeps direct retrieval. `web_search` is unchanged.
+
 ## Documentation
 
 Read the [fx documentation](https://fx.sh/docs).

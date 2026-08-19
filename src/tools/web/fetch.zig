@@ -12,6 +12,7 @@ const web_fetch_runtime = @import("../../core/tooling/web_fetch_runtime.zig");
 const web_search_contract = @import("../../core/tooling/web_search_contract.zig");
 const web_fetch_artifacts = @import("../../core/session/web_fetch_artifacts.zig");
 const content = @import("content.zig");
+const firecrawl_scrape = @import("firecrawl_scrape.zig");
 const html_to_markdown = @import("html_to_markdown.zig");
 const http_fetch = @import("http_fetch.zig");
 const url_policy = @import("url_policy.zig");
@@ -185,6 +186,9 @@ fn fetchConvertedOutcome(ctx: tool_dispatch.DispatchContext, url: []const u8, tr
     const display_url = try text_utils.redactUrlForDisplay(ctx.allocator, target.retrieval_url);
     defer ctx.allocator.free(display_url);
     emitProgress(ctx, .{ .fetching = display_url });
+    if (firecrawl_scrape.selectedApiKey()) |api_key| {
+        return firecrawlOutcome(ctx, url, target, api_key);
+    }
     const transport_started_at_ms = io_mod.milliTimestamp();
     var result = http_fetch.fetch(ctx.allocator, target, .{ .cancel_flag = ctx.cancel_flag }, transport) catch |err| {
         recordTargetHttpDiagnostic(transport_started_at_ms, 0, 0, @errorName(err));
@@ -209,6 +213,50 @@ fn fetchConvertedOutcome(ctx: tool_dispatch.DispatchContext, url: []const u8, tr
             break :blk .{ .failure = try crossHostRedirectFailure(ctx.allocator, url, cross_host_url) };
         },
     };
+}
+
+/// Firecrawl retrieves and converts the page remotely, so this path reuses the
+/// shared classification, cache, and reporting steps and only replaces the
+/// transport. The URL keeps its normal `url_policy` validation before it leaves
+/// the process.
+fn firecrawlOutcome(
+    ctx: tool_dispatch.DispatchContext,
+    url: []const u8,
+    target: url_policy.ValidatedUrl,
+    api_key: []const u8,
+) tool_dispatch.DispatchError!FetchOutcome {
+    const transport_started_at_ms = io_mod.milliTimestamp();
+    var document = firecrawl_scrape.scrape(ctx.allocator, .{
+        .api_key = api_key,
+        .url = target.retrieval_url,
+        .cancel_flag = ctx.cancel_flag,
+    }, firecrawl_scrape.defaultClient()) catch |err| {
+        recordTargetHttpDiagnostic(transport_started_at_ms, 0, 0, @errorName(err));
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return .{ .failure = try transportFailureBody(ctx.allocator, err, url) };
+    };
+    defer document.deinit(ctx.allocator);
+    recordTargetHttpDiagnostic(transport_started_at_ms, @intFromEnum(document.status), document.markdown.len, "");
+
+    if (document.status.class() != .success) {
+        const failure_body = try ctx.allocator.dupe(u8, document.markdown);
+        defer ctx.allocator.free(failure_body);
+        return .{ .failure = try fetchResultFailure(ctx.allocator, url, .{
+            .kind = .non_success_status,
+            .status = document.status,
+            .body = failure_body,
+        }) };
+    }
+
+    const success_display_url = try text_utils.redactUrlForDisplay(ctx.allocator, document.final_url);
+    defer ctx.allocator.free(success_display_url);
+    emitProgress(ctx, .{ .converting = success_display_url });
+    return .{ .success = try convertSuccess(ctx.allocator, .{
+        .final_url = document.final_url,
+        .status = document.status,
+        .body = document.markdown,
+        .content_type = document.mime_type,
+    }) };
 }
 
 fn emitProgress(ctx: tool_dispatch.DispatchContext, progress: types.WebFetchProgress) void {
