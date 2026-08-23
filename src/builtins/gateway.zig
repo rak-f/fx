@@ -10,6 +10,7 @@ const oauth_transport = @import("../core/auth/oauth_transport.zig");
 const secret = @import("../core/auth/secret.zig");
 const collections = @import("../core/shared/collections.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
+const firecrawl_search = @import("../gateway/firecrawl_search.zig");
 const gateway_error_format = @import("../core/shared/gateway_error_format.zig");
 const gateway_client = @import("../gateway/client.zig");
 const gateway_failure_diagnostics = @import("../core/gateway/gateway_failure_diagnostics.zig");
@@ -52,12 +53,16 @@ const oauth_response_max_bytes: usize = 64 * 1024;
 const web_search_system_prompt = "Research the user's query with the web_search tool and preserve sources for citation.";
 const perplexity_search_backend_id = web_search_contract.SearchBackendId{ .value = "ai_gateway_perplexity_search" };
 const parallel_search_backend_id = web_search_contract.SearchBackendId{ .value = "ai_gateway_parallel_search" };
+// Firecrawl talks to its own API with its own key, so it stays out of the
+// default order and is reached only through FX_WEB_SEARCH_BACKEND.
+const firecrawl_search_backend_id = web_search_contract.SearchBackendId{ .value = "firecrawl_search" };
 const default_web_search_backend_order = [_]web_search_contract.SearchBackendId{
     perplexity_search_backend_id,
     parallel_search_backend_id,
 };
 const perplexity_search_backend = [_]web_search_contract.SearchBackendId{perplexity_search_backend_id};
 const parallel_search_backend = [_]web_search_contract.SearchBackendId{parallel_search_backend_id};
+const firecrawl_search_backend = [_]web_search_contract.SearchBackendId{firecrawl_search_backend_id};
 const default_web_search_backend_policies = [_]web_search_policy.BackendPolicy{
     .{
         .id = perplexity_search_backend_id,
@@ -75,6 +80,20 @@ const default_web_search_backend_policies = [_]web_search_policy.BackendPolicy{
     },
     .{
         .id = parallel_search_backend_id,
+        .features = .{
+            .max_uses = .best_effort,
+            .allowed_domains = .pass_through,
+            .blocked_domains = .pass_through,
+            .ordered_sources = true,
+            .usage = true,
+            .terminal_incomplete = true,
+            .timeout = true,
+            .cancellation = true,
+            .result_bounds = .pass_through,
+        },
+    },
+    .{
+        .id = firecrawl_search_backend_id,
         .features = .{
             .max_uses = .best_effort,
             .allowed_domains = .pass_through,
@@ -690,6 +709,7 @@ pub fn preferredWebSearchBackendsOverride(raw: ?[]const u8) !?[]const web_search
     if (value.len == 0) return null;
     if (std.mem.eql(u8, value, "ai_gateway_perplexity_search")) return &perplexity_search_backend;
     if (std.mem.eql(u8, value, "ai_gateway_parallel_search")) return &parallel_search_backend;
+    if (std.mem.eql(u8, value, "firecrawl_search")) return &firecrawl_search_backend;
     return error.InvalidWebSearchBackend;
 }
 
@@ -712,6 +732,9 @@ fn executeWebSearchProvider(
     on_progress: ?ProgressFn,
     progress_ctx: ?*anyopaque,
 ) !Response {
+    if (request.backend.eql(firecrawl_search_backend_id)) {
+        return executeFirecrawlSearch(alloc, request, on_progress, progress_ctx);
+    }
     return executeGatewayWorker(alloc, .{
         .api_key = inputs.api_key,
         .team = inputs.gateway_team,
@@ -1067,6 +1090,98 @@ fn normalizeGatewayCompletion(
     };
 }
 
+/// Runs one bounded Firecrawl `/v2/search` request and maps its sources onto
+/// the shared provider response. Firecrawl answers with ranked sources rather
+/// than a model completion, so the backend never spends worker tokens.
+fn executeFirecrawlSearch(
+    alloc: Allocator,
+    request: Request,
+    on_progress: ?ProgressFn,
+    progress_ctx: ?*anyopaque,
+) !Response {
+    const api_key = firecrawl_search.apiKey() orelse return error.MissingFirecrawlApiKey;
+    if (request.cancel_flag.load(.seq_cst)) return error.Cancelled;
+    if (on_progress) |progress| progress(progress_ctx orelse return error.MissingProgressContext, .{ .query_update = request.query });
+
+    var result = try firecrawl_search.execute(
+        alloc,
+        api_key,
+        .{
+            .query = request.query,
+            .allowed_domains = request.allowed_domains,
+            .blocked_domains = request.blocked_domains,
+            .max_results = request.max_results,
+        },
+        deadlineAfterMs(request.timeout_ms),
+        @constCast(request.cancel_flag),
+    );
+    defer result.deinit(alloc);
+
+    return normalizeFirecrawlSearch(alloc, request, result, on_progress, progress_ctx);
+}
+
+fn normalizeFirecrawlSearch(
+    alloc: Allocator,
+    request: Request,
+    result: firecrawl_search.Result,
+    on_progress: ?ProgressFn,
+    progress_ctx: ?*anyopaque,
+) !Response {
+    var content: std.ArrayList(web_search_contract.ResultItem) = .empty;
+    errdefer deinitItems(alloc, &content);
+
+    if (result.status != .ok) {
+        try content.append(alloc, .{ .terminal_incomplete = .{
+            .stop_reason = try alloc.dupe(u8, "error"),
+            .message = try std.fmt.allocPrint(
+                alloc,
+                "Firecrawl search returned HTTP status {d}",
+                .{@intFromEnum(result.status)},
+            ),
+        } });
+        return .{
+            .content = try content.toOwnedSlice(alloc),
+            .stop_reason = try alloc.dupe(u8, "error"),
+            .usage = .{ .web_search_requests = 0 },
+        };
+    }
+
+    var received_hits: ?usize = null;
+    map_result: {
+        const hits = parseSearchHits(alloc, result.body, request.max_results) catch |err| {
+            try content.append(alloc, .{ .error_text = try std.fmt.allocPrint(
+                alloc,
+                "Firecrawl search result decode failed: {s}",
+                .{@errorName(err)},
+            ) });
+            break :map_result;
+        };
+        errdefer deinitHits(alloc, hits);
+        const tool_use_id = try alloc.dupe(u8, firecrawl_search_backend_id.value);
+        errdefer alloc.free(tool_use_id);
+        try content.append(alloc, .{ .search = .{
+            .tool_use_id = tool_use_id,
+            .content = hits,
+        } });
+        received_hits = hits.len;
+    }
+
+    if (received_hits) |count| {
+        if (on_progress) |progress| progress(progress_ctx orelse return error.MissingProgressContext, .{
+            .results_received = .{
+                .query = request.query,
+                .result_count = count,
+            },
+        });
+    }
+
+    return .{
+        .content = try content.toOwnedSlice(alloc),
+        .stop_reason = try alloc.dupe(u8, "stop"),
+        .usage = .{ .web_search_requests = 1 },
+    };
+}
+
 fn parseSearchHits(alloc: Allocator, json_text: []const u8, max_results: u8) ![]web_search_contract.Source {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json_text, .{});
     defer parsed.deinit();
@@ -1085,7 +1200,7 @@ fn parseSearchHits(alloc: Allocator, json_text: []const u8, max_results: u8) ![]
 fn searchResultValues(value: std.json.Value) ?[]const std.json.Value {
     if (value == .array) return value.array.items;
     if (value != .object) return null;
-    inline for (&.{ "results", "sources", "data", "response" }) |name| {
+    inline for (&.{ "results", "sources", "data", "response", "web" }) |name| {
         if (value.object.get(name)) |nested| {
             if (searchResultValues(nested)) |values| return values;
         }
@@ -1295,6 +1410,25 @@ test "provider search result drops unsafe citation urls" {
 
     try std.testing.expectEqual(@as(usize, 1), hits.len);
     try std.testing.expectEqualStrings("https://example.com/docs", hits[0].url);
+}
+
+test "firecrawl search sources decode from the Firecrawl response envelope" {
+    const alloc = std.testing.allocator;
+    const hits = try parseSearchHits(
+        alloc,
+        \\{"success":true,"data":{"web":[
+        \\  {"url":"https://ziglang.org/download/0.16.0/release-notes.html","title":"0.16.0 Release Notes","position":1},
+        \\  {"url":"javascript:alert(1)","title":"unsafe","position":2},
+        \\  {"url":"https://ziglang.org/news/0.16.0-released/","title":"0.16.0 Released","position":3}
+        \\]},"creditsUsed":2,"id":"01a02dcf-068d-72ca-a034-8fb47590f000"}
+    ,
+        10,
+    );
+    defer deinitHits(alloc, hits);
+
+    try std.testing.expectEqual(@as(usize, 2), hits.len);
+    try std.testing.expectEqualStrings("0.16.0 Release Notes", hits[0].title);
+    try std.testing.expectEqualStrings("https://ziglang.org/news/0.16.0-released/", hits[1].url);
 }
 
 fn expectGatewayWorkerAdapterExecutes(backend: web_search_contract.SearchBackendId) !void {
@@ -1885,7 +2019,8 @@ test "built-in model catalog owns default and loopback target resolution" {
 
 test "built-in gateway owns the admitted web search provider policy" {
     try std.testing.expect(web_search_policy.hasAdmittedBackendPolicy(default_web_search_policy.backend_policies));
-    try std.testing.expectEqual(@as(usize, 2), default_web_search_policy.backend_policies.len);
+    try std.testing.expectEqual(@as(usize, 3), default_web_search_policy.backend_policies.len);
+    try std.testing.expectEqual(@as(usize, 2), default_web_search_policy.preferred_backends.len);
     try std.testing.expect(perplexity_search_backend_id.eql(default_web_search_policy.preferred_backends[0]));
     try std.testing.expect(parallel_search_backend_id.eql(default_web_search_policy.preferred_backends[1]));
 
@@ -1900,6 +2035,71 @@ test "built-in gateway owns the admitted web search provider policy" {
         try std.testing.expect(backend.features.cancellation);
         try std.testing.expect(backend.features.result_bounds == .pass_through or backend.features.result_bounds == .post_filter);
     }
+}
+
+test "firecrawl web search backend is catalogued but never selected by default" {
+    try std.testing.expect(web_search_policy.backendCanSatisfy(
+        default_web_search_policy.backend_policies[2],
+        .{ .has_allowed_domains = true, .has_blocked_domains = true },
+    ));
+    try std.testing.expect(firecrawl_search_backend_id.eql(default_web_search_policy.backend_policies[2].id));
+    for (default_web_search_policy.preferred_backends) |id| {
+        try std.testing.expect(!firecrawl_search_backend_id.eql(id));
+    }
+    try std.testing.expect(firecrawl_search_backend_id.eql(
+        (try preferredWebSearchBackendsOverride("firecrawl_search")).?[0],
+    ));
+}
+
+test "firecrawl web search maps ranked sources into a single search block" {
+    const alloc = std.testing.allocator;
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var body = "{\"success\":true,\"data\":{\"web\":[{\"url\":\"https://ziglang.org/\",\"title\":\"Zig\"}]},\"creditsUsed\":1}".*;
+    var response = try normalizeFirecrawlSearch(
+        alloc,
+        .{
+            .backend = firecrawl_search_backend_id,
+            .query = "latest Zig release",
+            .cancel_flag = &cancel_flag,
+        },
+        .{ .status = .ok, .body = &body },
+        null,
+        null,
+    );
+    defer response.deinit(alloc);
+
+    try std.testing.expectEqual(@as(usize, 1), response.content.len);
+    try std.testing.expectEqualStrings("firecrawl_search", response.content[0].search.tool_use_id);
+    try std.testing.expectEqual(@as(usize, 1), response.content[0].search.content.len);
+    try std.testing.expectEqualStrings("https://ziglang.org/", response.content[0].search.content[0].url);
+    try std.testing.expectEqualStrings("stop", response.stop_reason.?);
+    try std.testing.expectEqual(@as(u32, 1), response.usage.?.web_search_requests);
+    // Firecrawl bills credits rather than worker tokens.
+    try std.testing.expectEqual(@as(u64, 0), response.usage.?.input_tokens);
+    try std.testing.expectEqual(@as(u64, 0), response.usage.?.output_tokens);
+}
+
+test "firecrawl web search reports an unsuccessful status as terminal incomplete" {
+    const alloc = std.testing.allocator;
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var body = "{\"error\":\"Unauthorized\"}".*;
+    var response = try normalizeFirecrawlSearch(
+        alloc,
+        .{
+            .backend = firecrawl_search_backend_id,
+            .query = "latest Zig release",
+            .cancel_flag = &cancel_flag,
+        },
+        .{ .status = .unauthorized, .body = &body },
+        null,
+        null,
+    );
+    defer response.deinit(alloc);
+
+    try std.testing.expectEqual(@as(usize, 1), response.content.len);
+    try std.testing.expectEqualStrings("error", response.content[0].terminal_incomplete.stop_reason);
+    try std.testing.expect(std.mem.find(u8, response.content[0].terminal_incomplete.message, "401") != null);
+    try std.testing.expectEqual(@as(u32, 0), response.usage.?.web_search_requests);
 }
 
 test "built-in web search provider preserves missing worker configuration error" {

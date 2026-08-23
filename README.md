@@ -119,6 +119,15 @@ The WebAssembly SDK is experimental. See the [WebAssembly SDK](sdk/README.md) an
 
 Add reusable instructions with [skills](https://fx.sh/docs/capabilities/skills), connect external tools through [MCP](https://fx.sh/docs/capabilities/mcp), or delegate independent work to [subagents](https://fx.sh/docs/capabilities/subagents). Project instruction files may link within their scope, and read-only workspace or compatibility skill directories and their primary `SKILL.md` files may link within their owning workspace or home; managed skills, secondary resources, and escaping links remain no-follow. Skills installed via symlinks that resolve outside home or workspace (e.g. Nix store paths) are loaded when their resolved target is inside a directory listed in the `FX_SKILL_SYMLINK_AUTHORITIES` environment variable (colon-separated absolute paths). `fx status` and `fx doctor` report an invalid trusted MCP profile without starting its servers.
 
+The `web_search` tool resolves queries through Vercel AI Gateway by default. To resolve them with [Firecrawl](https://docs.firecrawl.dev) instead, set a Firecrawl API key and select its backend:
+
+```bash
+export FIRECRAWL_API_KEY=fc-...
+export FX_WEB_SEARCH_BACKEND=firecrawl_search
+```
+
+fx then calls the [Firecrawl search API](https://docs.firecrawl.dev/api-reference/endpoint/search) directly and returns its ranked sources, with no Gateway worker model in the request path. The tool's `allowed_domains` and `blocked_domains` arguments map to Firecrawl's mutually exclusive `includeDomains` and `excludeDomains` filters. Leaving `FX_WEB_SEARCH_BACKEND` unset keeps the default Gateway backends. `web_search` itself is available on the Gateway provider route only, so this backend does not apply to the Codex and Grok subscription routes.
+
 ## Documentation
 
 Read the [fx documentation](https://fx.sh/docs).

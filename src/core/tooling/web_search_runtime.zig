@@ -323,6 +323,7 @@ fn shouldRecordFailedNetworkCall(err: anyerror) bool {
     return switch (err) {
         error.Cancelled,
         error.ConflictingDomainFilters,
+        error.MissingFirecrawlApiKey,
         error.MissingGatewaySearchConfiguration,
         error.MissingWebSearchProvider,
         error.OutOfMemory,
